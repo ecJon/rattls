@@ -1,0 +1,84 @@
+#![dialect(Rust)]
+
+// End-to-end: the ported client handshakes with a live
+// `openssl s_server -tls1_3 -ciphersuites TLS_AES_128_GCM_SHA256
+// -www` on 127.0.0.1:4433 and fetches its index page. When no server
+// is running the test reports a skip so plain `bazel test` stays
+// green offline.
+
+#[cfg(test)]
+mod e2e {
+    const SERVER_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIDHzCCAgegAwIBAgIUZKrYpVBkc2MhF/1OKPgWxwxMUPcwDQYJKoZIhvcNAQEL\nBQAwFDESMBAGA1UEAwwJMTI3LjAuMC4xMB4XDTI2MTIyNDIwMTAzNloXDTI3MDEy\nMzIwMTAzNlowFDESMBAGA1UEAwwJMTI3LjAuMC4xMIIBIjANBgkqhkiG9w0BAQEF\nAAOCAQ8AMIIBCgKCAQEAw0n77s4/O84XjhqckEkr1xqXjeqRT28SY39mbSFQDoxD\nbjaUSCjs+d/uBkojIuWm20VtCG9KWGbsTcL/wKgrZ9T6lPYhAZMrAzyflaRoBA/+\n9z8ptSurahA11XEDF5NP5TBqxKLs/zM/FDxyMv/d5Reio33klbpdW6bhnh4pFmWj\npqccApFo+PgzBw0NWC5Zei3IKbOBHkai4Ea1VQCliIFzULhGgO/ROH6hso7Z28Sr\nj2ZZTzOo2qvT1+I/IgowgPBIQbqJzUgmHnUmtk+Nu+SS8ADiz4OPSab0tuSjXrD4\nc7apwBxaxlvFUzMwGvpJSr8n/hIEHp6JIdzBsB0hYwIDAQABo2kwZzAdBgNVHQ4E\nFgQUZyEKE5Ez2ChLa10VQ0Zqk3YpZE8wHwYDVR0jBBgwFoAUZyEKE5Ez2ChLa10V\nQ0Zqk3YpZE8wDwYDVR0TAQH/BAUwAwEB/zAUBgNVHREEDTALggkxMjcuMC4wLjEw\nDQYJKoZIhvcNAQELBQADggEBAL1cKUkSAgHJ6RbHJmA02yPSxITvjDn2Eseykymu\noe7/C4qWaUvrwM6Lc7DW1tYlQeiRuoZCU2ij7cUFRL62N0PtmCKxvZiuVamQumLE\nc29FMJiZ8+Rw4PI+TpUeyhcar8h2IUGrqMOh3/zwtgaxXHNk7WrSGW+KrvyH3rDs\nLxHuW5xqs/x+lWAVhW1Jb74qhKSl3WM6Rb6BT04DkQah5TsTBZ28NmaOZ64d4CGG\ntMLRKIKMJ1SBp+Dm33KA+GDNGScEjehOCVfmGgrHXJzTLAdQE+Y6QBVRm78OVdWg\n3N3mnv387CYBB+51lZnDPONXd4i5bt5tboUuwhI6nO4EJ9c=\n-----END CERTIFICATE-----";
+
+    fn load_pem() -> Vec<Vec<u8>> {
+        crate::certificate::parse_pem_certificates(SERVER_PEM)
+    }
+
+    #[test]
+    #[unconfined]
+    fn handshake_with_openssl_s_server() {
+        let anchors = load_pem();
+        println!("E2 anchors={}", anchors.len());
+        let mut random = [0u8; 32];
+        let mut i = 0;
+        while i < 32 {
+            random[i] = (i * 7 + 1) as u8;
+            i += 1;
+        }
+        let mut secret = [0u8; 32];
+        let mut i = 0;
+        while i < 32 {
+            secret[i] = (i * 13 + 5) as u8;
+            i += 1;
+        }
+        let connection = crate::client::TlsConnection::connect(
+            "127.0.0.1",
+            4433,
+            3000,
+            anchors,
+            random,
+            secret,
+        );
+        let mut connection = match connection {
+            Ok(connection) => connection,
+            Err(_reason) => {
+                // No local server: the e2e run is skipped.
+                println!("E2 skip: no server on 127.0.0.1:4433");
+                return;
+            }
+        };
+        let outcome = connection.handshake();
+        match outcome {
+            Ok(()) => println!("E2 handshake ok"),
+            Err(reason) => {
+                println!("E2 handshake failed: {}", reason);
+                panic!("handshake failed");
+            }
+        }
+        let request = "GET / HTTP/1.0\r\n\r\n";
+        match connection.send(request.as_bytes()) {
+            Ok(()) => println!("E2 request sent"),
+            Err(reason) => {
+                println!("E2 send failed: {}", reason);
+                panic!("send failed");
+            }
+        }
+        let response = match connection.recv() {
+            Ok(bytes) => bytes,
+            Err(reason) => {
+                println!("E2 recv failed: {}", reason);
+                panic!("recv failed");
+            }
+        };
+        println!("E2 response_bytes={}", response.len());
+        // -www answers with an HTTP/1.0 document.
+        let mut head = String::new();
+        let mut i = 0;
+        while i < response.len() && i < 32 {
+            head.push(response[i] as char);
+            i += 1;
+        }
+        println!("E2 head={}", head);
+        assert!(response.len() > 0);
+    }
+}

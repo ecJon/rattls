@@ -1,0 +1,16 @@
+# The tls crate: a minimal TLS 1.3 client (pure state machine + IO).
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "tls",
+    deps = [
+        "//cryptography:cryptography",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "tls_test",
+    size = "small",
+    crate = ":tls",
+)

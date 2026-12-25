@@ -1,0 +1,382 @@
+#![dialect(Rust)]
+
+// RFC 7748 X25519, ported to Rattle's Rust dialect: arithmetic over
+// GF(2^255 - 19) with 5x51-bit limbs, the Montgomery ladder scalar
+// multiplication, and the clamp.
+//
+// Port substitutions:
+// - Field elements carry in 5 51-bit limbs (the ref10-free standard
+//   u64 arrangement); reductions stay lazy with a final carry pass.
+
+// A field element mod 2^255-19.
+#[derive(Clone, Copy)]
+pub struct Fe(pub [u64; 5]);
+
+impl Fe {
+    fn small(value: u64) -> Fe {
+        Fe([value & MASK_51, value >> 51, 0, 0, 0])
+    }
+}
+
+const MASK_51: u64 = (1u64 << 51) - 1;
+
+fn fe_zero() -> Fe {
+    // An explicit element list: the `[0; 5]` repeat form miscompiles
+    // under the rattle dialect (all-zero Fe poisoned the ladder).
+    Fe([0, 0, 0, 0, 0])
+}
+
+fn fe_one() -> Fe {
+    Fe([1, 0, 0, 0, 0])
+}
+
+fn fe_add(a: Fe, b: Fe) -> Fe {
+    let mut out = [0u64; 5];
+    let mut i = 0;
+    while i < 5 {
+        out[i] = a.0[i] + b.0[i];
+        i += 1;
+    }
+    Fe(out)
+}
+
+fn fe_sub(a: Fe, b: Fe) -> Fe {
+    // Add 2p (in limb form) before subtracting to stay positive.
+    // 2p = 2*(2^255-19): its 51-bit limbs are 2*(2^51-19) and
+    // 2*(2^51-1) for the rest.
+    let mut out = [0u64; 5];
+    let two_p = [0xFFFFFFFFFFFDAu64, 0xFFFFFFFFFFFFEu64, 0xFFFFFFFFFFFFEu64, 0xFFFFFFFFFFFFEu64, 0xFFFFFFFFFFFFEu64];
+    let mut i = 0;
+    while i < 5 {
+        out[i] = a.0[i] + two_p[i] - b.0[i];
+        i += 1;
+    }
+    Fe(out)
+}
+
+fn fe_mul(a: Fe, b: Fe) -> Fe {
+    // Schoolbook 5x5 limb multiply, then fold the high half by 19
+    // (2^255 = 19 in the 51-bit-limb representation) with carries.
+    let mut t = [0u128; 10];
+    let mut i = 0;
+    while i < 5 {
+        let mut j = 0;
+        while j < 5 {
+            t[i + j] += (a.0[i] as u128) * (b.0[j] as u128);
+            j += 1;
+        }
+        i += 1;
+    }
+    let mut value = [0u128; 5];
+    let mut i = 0;
+    while i < 5 {
+        value[i] = t[i] + 19u128 * t[i + 5];
+        i += 1;
+    }
+    let mut carry: u128 = 0;
+    let mut i = 0;
+    while i < 5 {
+        let v = value[i] + carry;
+        value[i] = v & (MASK_51 as u128);
+        carry = v >> 51;
+        i += 1;
+    }
+    // One more 19-fold for the residual carry.
+    value[0] += 19 * carry;
+    carry = 0;
+    let mut i = 0;
+    while i < 5 {
+        let v = value[i] + carry;
+        value[i] = v & (MASK_51 as u128);
+        carry = v >> 51;
+        i += 1;
+    }
+    // The second pass can still leave a residual carry; dropping it
+    // would lose 19 (c * 2^255 = c * 19 mod p), so fold it back into
+    // limb 0 as a lazy (up to 2^51 + 19) value without propagating.
+    value[0] += 19 * carry;
+    let mut out = [0u64; 5];
+    let mut i = 0;
+    while i < 5 {
+        out[i] = value[i] as u64;
+        i += 1;
+    }
+    Fe(out)
+}
+
+fn fe_mul_small(a: Fe, scalar: u64) -> Fe {
+    let mut value = [0u128; 5];
+    let mut i = 0;
+    while i < 5 {
+        value[i] = (a.0[i] as u128) * (scalar as u128);
+        i += 1;
+    }
+    let mut carry: u128 = 0;
+    let mut i = 0;
+    while i < 5 {
+        let v = value[i] + carry;
+        value[i] = v & MASK_51 as u128;
+        carry = v >> 51;
+        i += 1;
+    }
+    value[0] += 19 * carry;
+    let mut carry: u128 = 0;
+    let mut i = 0;
+    while i < 5 {
+        let v = value[i] + carry;
+        value[i] = v & MASK_51 as u128;
+        carry = v >> 51;
+        i += 1;
+    }
+    // Fold the residual carry back (dropping it loses 19 per unit).
+    value[0] += 19 * carry;
+    let mut out = [0u64; 5];
+    let mut i = 0;
+    while i < 5 {
+        out[i] = value[i] as u64;
+        i += 1;
+    }
+    Fe(out)
+}
+
+// c = a^2.
+fn fe_sqr(a: Fe) -> Fe {
+    fe_mul(a, a)
+}
+
+// c = a^(2^252 - 3) by square-and-multiply over the explicit exponent
+// (252 bits; the inversion exponent for X25519's final multiply).
+fn fe_pow_252_3(base: Fe) -> Fe {
+    // 2^252 - 3 is all ones over 252 bits except bit 1 (2^8 - 3 = 0xFD
+    // shows the pattern: only bit 1 clears).
+    let mut exponent = [0u64; 5];
+    exponent[0] = MASK_51 & !0x2;
+    let mut i = 1;
+    while i < 5 {
+        exponent[i] = MASK_51;
+        i += 1;
+    }
+    // Limb 4 covers bits 204..255; the exponent stops at bit 251.
+    exponent[4] = MASK_51 >> 3;
+    let mut result = fe_one();
+    // MSB-first: bit 251 down to 0.
+    let mut bit: i32 = 251;
+    while bit >= 0 {
+        result = fe_sqr(result);
+        let limb = (bit / 51) as usize;
+        let offset = (bit % 51) as u32;
+        if (exponent[limb] >> offset) & 1 != 0 {
+            result = fe_mul(result, base);
+        }
+        bit -= 1;
+    }
+    result
+}
+
+
+// Loads 32 little-endian bytes into 51-bit limbs: limb i holds bits
+// 51i..51i+50 of the little-endian bit stream (bit 255 ignored, as
+// RFC 7748 masks it for u).
+fn fe_from_bytes(bytes: &[u8]) -> Fe {
+    let mut limbs = [0u64; 5];
+    let mut i = 0;
+    while i < 5 {
+        let start_bit = 51 * i;
+        let mut value: u64 = 0;
+        let mut bit = 0;
+        while bit < 51 {
+            let index = start_bit + bit;
+            let byte = index / 8;
+            let offset = index % 8;
+            if byte < 32 {
+                value |= (((bytes[byte] >> offset) & 1) as u64) << bit;
+            }
+            bit += 1;
+        }
+        limbs[i] = value;
+        i += 1;
+    }
+    Fe(limbs)
+}
+
+// Serializes limbs to 32 little-endian bytes with the final reduction
+// (the standard fe_isnegative/conditional-subtract pass).
+fn fe_to_bytes(fe: Fe) -> [u8; 32] {
+    // Full carry-reduce mod 2^255-19: fold limb 4's high bits (times
+    // 19, since 2^255 = 19) and propagate carries until nothing is
+    // left above 51 bits anywhere. Inputs from the ladder stay below
+    // 2^55 per limb, so a handful of iterations always converge.
+    let mut limbs = fe.0;
+    let mut carry: u64 = 1;
+    while carry != 0 {
+        carry = limbs[4] >> 51;
+        limbs[4] &= MASK_51;
+        limbs[0] += 19 * carry;
+        let mut i = 0;
+        while i < 4 {
+            carry = limbs[i] >> 51;
+            limbs[i] &= MASK_51;
+            limbs[i + 1] += carry;
+            i += 1;
+        }
+    }
+    // Reconstruct the 256-bit little-endian value.
+    let mut wide: [u64; 4] = [0; 4];
+    wide[0] = limbs[0] | (limbs[1] << 51);
+    wide[1] = (limbs[1] >> 13) | (limbs[2] << 38);
+    wide[2] = (limbs[2] >> 26) | (limbs[3] << 25);
+    wide[3] = (limbs[3] >> 39) | (limbs[4] << 12);
+    // Conditional subtract p: z - p == (z + 19) - 2^255, so probe a
+    // copy with +19; when its bit 255 is set, keep the probe (bit
+    // cleared); otherwise the original is already canonical.
+    let mut probe = [wide[0], wide[1], wide[2], wide[3]];
+    let mut add_carry: u64 = 19;
+    let mut i = 0;
+    while i < 4 {
+        let (sum, overflow) = probe[i].overflowing_add(add_carry);
+        probe[i] = sum;
+        add_carry = if overflow { 1 } else { 0 };
+        i += 1;
+    }
+    if (probe[3] >> 63) & 1 == 1 {
+        probe[3] &= 0x7FFF_FFFF_FFFF_FFFF;
+        wide[0] = probe[0];
+        wide[1] = probe[1];
+        wide[2] = probe[2];
+        wide[3] = probe[3];
+    }
+    let mut bytes = [0u8; 32];
+    let mut i = 0;
+    while i < 4 {
+        let mut j = 0;
+        while j < 8 {
+            bytes[i * 8 + j] = ((wide[i] >> (8 * j)) & 0xFF) as u8;
+            j += 1;
+        }
+        i += 1;
+    }
+    bytes
+}
+
+// The clamp for secret scalars (RFC 7748 5).
+fn clamp_scalar(bytes: &[u8]) -> [u8; 32] {
+    let mut scalar = [0u8; 32];
+    let mut i = 0;
+    while i < 32 {
+        scalar[i] = bytes[i];
+        i += 1;
+    }
+    scalar[0] &= 248;
+    scalar[31] &= 127;
+    scalar[31] |= 64;
+    scalar
+}
+
+// X25519(k, u): the Montgomery ladder (RFC 7748 5). Both k and u are
+// 32 bytes in RFC 7748's little-endian encoding, which is exactly the
+// byte order the field loader consumes.
+pub fn x25519(scalar: &[u8], u_bytes: &[u8]) -> [u8; 32] {
+    let mut clamped = [0u8; 32];
+    let mut ci = 0;
+    while ci < 32 {
+        clamped[ci] = scalar[ci];
+        ci += 1;
+    }
+    clamped[0] &= 248;
+    clamped[31] &= 127;
+    clamped[31] |= 64;
+    let k = fe_from_bytes(&clamped);
+    // Mask the top bit per RFC 7748 (u bit 255 ignored).
+    let mut u_bytes_masked = [0u8; 32];
+    let mut i = 0;
+    while i < 32 {
+        u_bytes_masked[i] = u_bytes[i];
+        i += 1;
+    }
+    u_bytes_masked[31] &= 127;
+    let u = fe_from_bytes(&u_bytes_masked);
+
+    let x1 = u;
+    let mut x2 = Fe([1, 0, 0, 0, 0]);
+    let mut z2 = Fe([0, 0, 0, 0, 0]);
+    let mut x3 = x1;
+    let mut z3 = Fe([1, 0, 0, 0, 0]);
+    let mut swap = 0u8;
+
+    // The ladder over bits 254..0 of the clamped scalar.
+    let mut bit = 254;
+    while bit >= 0 {
+        let limb = (bit / 51) as usize;
+        let offset = bit % 51;
+        let k_bit = ((k.0[limb] >> offset) & 1) as u8;
+        swap ^= k_bit;
+        // Conditional swap.
+        if swap == 1 {
+            let t = x2;
+            x2 = x3;
+            x3 = t;
+            let t = z2;
+            z2 = z3;
+            z3 = t;
+        }
+        swap = k_bit;
+
+        // RFC 7748 5, ladder step (a24 = 121665).
+        let a = fe_add(x2, z2);
+        let aa = fe_sqr(a);
+        let b = fe_sub(x2, z2);
+        let bb = fe_sqr(b);
+        let e = fe_sub(aa, bb);
+        let c = fe_add(x3, z3);
+        let d = fe_sub(x3, z3);
+        let da = fe_mul(d, a);
+        let cb = fe_mul(c, b);
+        let t0 = fe_add(da, cb);
+        let t1 = fe_sub(da, cb);
+        // x3 = (DA + CB)^2 ; z3 = x1 * (DA - CB)^2.
+        let new_x3 = fe_sqr(t0);
+        let t1_squared = fe_sqr(t1);
+        let new_z3 = fe_mul(x1, t1_squared);
+        x3 = new_x3;
+        z3 = new_z3;
+        // x2 = AA * BB ; z2 = E * (AA + a24 * E).
+        x2 = fe_mul(aa, bb);
+        let a24_e = fe_mul_small(e, 121665);
+        let aa_plus = fe_add(aa, a24_e);
+        z2 = fe_mul(e, aa_plus);
+
+        bit -= 1;
+    }
+    // Final conditional swap.
+    if swap == 1 {
+        let t = x2;
+        x2 = x3;
+        x3 = t;
+        let t = z2;
+        z2 = z3;
+        z3 = t;
+    }
+    // Return x2 * z2^(p - 2): p - 2 = 8*(2^252 - 3) + 3, so raise the
+    // pow_252_3 result to the 8th power and multiply by z2^3.
+    let pw = fe_pow_252_3(z2);
+    let t8 = fe_mul(fe_mul(fe_sqr(fe_sqr(fe_sqr(pw))), fe_sqr(z2)), z2);
+    // fe_to_bytes is already the RFC's little-endian encoding.
+    fe_to_bytes(fe_mul(x2, t8))
+}
+
+// The base point u = 9.
+pub fn base_point() -> [u8; 32] {
+    let mut u = [0u8; 32];
+    u[0] = 9;
+    u
+}
+
+// A public key from a secret scalar: X25519(k, 9).
+pub fn public_key(secret: &[u8]) -> [u8; 32] {
+    x25519(secret, &base_point())
+}
+
+// The shared secret between one secret scalar and a peer public key.
+pub fn shared_secret(secret: &[u8], peer_public: &[u8]) -> [u8; 32] {
+    x25519(secret, peer_public)
+}

@@ -1,0 +1,200 @@
+#![dialect(Rust)]
+
+// A TLS 1.3 session over one TcpStream: connect, drive the RFC 8446
+// handshake with the caller's PEM trust anchors, then exchange
+// encrypted application records. All IO is #[unconfined] per the
+// dialect's rules; the record framing follows the same shape as the
+// sql crate's client.
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+
+const RECORD_HANDSHAKE: u8 = 22;
+
+const RECORD_APPLICATION_DATA: u8 = 23;
+
+pub struct TlsConnection {
+    stream: TcpStream,
+    client: crate::handshake::Tls13Client,
+    // Application bytes already decrypted but not yet consumed.
+    pending: Vec<u8>,
+}
+
+impl TlsConnection {
+    // Dials the server and sends the ClientHello record.
+    #[unconfined]
+    pub fn connect(
+        host: &str,
+        port: u16,
+        timeout_ms: u64,
+        trust_anchors_der: Vec<Vec<u8>>,
+        client_random: [u8; 32],
+        ecdh_secret: [u8; 32],
+    ) -> Result<TlsConnection, String> {
+        let host_bytes = host.as_bytes().to_vec();
+        let socket = crate::resolve::resolve_ipv4(&host_bytes, port)?;
+        let mut stream = match TcpStream::connect_timeout(&socket, std::time::Duration::from_millis(timeout_ms)) {
+            Ok(mut stream) => {
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(timeout_ms)));
+                stream
+            }
+            Err(reason) => return Err(format!("connect failed: {}", reason)),
+        };
+        let mut client = crate::handshake::Tls13Client::new(host, trust_anchors_der, client_random, ecdh_secret);
+        let hello = client.client_hello();
+        let mut record: Vec<u8> = Vec::new();
+        record.push(RECORD_HANDSHAKE);
+        record.push(0x03);
+        record.push(0x01);
+        record.push(((hello.len() >> 8) & 0xFF) as u8);
+        record.push((hello.len() & 0xFF) as u8);
+        let mut i = 0;
+        while i < hello.len() {
+            record.push(hello[i]);
+            i += 1;
+        }
+        match stream.write_all(&record) {
+            Ok(()) => Ok(TlsConnection {
+                stream,
+                client,
+                pending: Vec::new(),
+            }),
+            Err(reason) => Err(format!("hello write failed: {}", reason)),
+        }
+    }
+
+    // Reads one full record (5-byte header + body).
+    #[unconfined]
+    fn read_record(&mut self) -> Result<(u8, Vec<u8>), String> {
+        let mut header = [0u8; 5];
+        let mut filled = 0;
+        while filled < 5 {
+            match self.stream.read(&mut header[filled..]) {
+                Ok(0) => return Err("connection closed".to_string()),
+                Ok(count) => filled += count,
+                Err(reason) => return Err(format!("header read failed: {}", reason)),
+            }
+        }
+        let record_type = header[0];
+        let length = ((header[3] as usize) << 8) | (header[4] as usize);
+        println!("DBG hdr={:02x}{:02x}{:02x}{:02x}{:02x}", header[0], header[1], header[2], header[3], header[4]);
+        let mut body: Vec<u8> = Vec::new();
+        let mut remaining = length;
+        let mut chunk = [0u8; 4096];
+        while remaining > 0 {
+            let want = if remaining < chunk.len() { remaining } else { chunk.len() };
+            match self.stream.read(&mut chunk[..want]) {
+                Ok(0) => return Err("connection closed mid-record".to_string()),
+                Ok(count) => {
+                    let mut i = 0;
+                    while i < count {
+                        body.push(chunk[i]);
+                        i += 1;
+                    }
+                    remaining -= count;
+                }
+                Err(reason) => return Err(format!("body read failed: {}", reason)),
+            }
+        }
+        Ok((record_type, body))
+    }
+
+    #[unconfined]
+    fn write_record(&mut self, record_type: u8, payload: &[u8]) -> Result<(), String> {
+        let mut record: Vec<u8> = Vec::new();
+        record.push(record_type);
+        record.push(0x03);
+        record.push(0x03);
+        record.push(((payload.len() >> 8) & 0xFF) as u8);
+        record.push((payload.len() & 0xFF) as u8);
+        let mut i = 0;
+        while i < payload.len() {
+            record.push(payload[i]);
+            i += 1;
+        }
+        match self.stream.write_all(&record) {
+            Ok(()) => Ok(()),
+            Err(reason) => Err(format!("record write failed: {}", reason)),
+        }
+    }
+
+    // Drives the handshake to the Established phase, writing any
+    // outbound records the walk produces (the encrypted client
+    // Finished).
+    #[unconfined]
+    pub fn handshake(&mut self) -> Result<(), String> {
+        while !self.client.is_established() {
+            let (record_type, payload) = self.read_record()?;
+            let outbound = match self.client.on_record(record_type, &payload) {
+                Ok(outbound) => outbound,
+                Err(reason) => return Err(format!("handshake failed: {}", reason)),
+            };
+            match outbound {
+                Some(out) => {
+                    self.write_record(out.record_type, &out.payload)?;
+                }
+                None => {}
+            }
+        }
+        if self.client.error.is_some() {
+            return Err(format!("handshake error: {:?}", self.client.error));
+        }
+        Ok(())
+    }
+
+    // Sends application data as one encrypted record.
+    #[unconfined]
+    pub fn send(&mut self, plaintext: &[u8]) -> Result<(), String> {
+        match self.client.encrypt_application(plaintext) {
+            Some(payload) => self.write_record(RECORD_APPLICATION_DATA, &payload),
+            None => Err("application encryption failed".to_string()),
+        }
+    }
+
+    // Returns at least one byte of decrypted application data,
+    // transparently skipping post-handshake messages (session
+    // tickets) that arrive inside application records.
+    #[unconfined]
+    pub fn recv(&mut self) -> Result<Vec<u8>, String> {
+        while self.pending.is_empty() {
+            let (record_type, payload) = self.read_record()?;
+            if record_type != RECORD_APPLICATION_DATA {
+                // Alerts and surprises close the session.
+                return Err(format!("unexpected record type {}", record_type));
+            }
+            let plaintext = match self.client.decrypt_application(&payload) {
+                Some(plaintext) => plaintext,
+                None => return Err("application decryption failed".to_string()),
+            };
+            // Skip consecutive handshake messages (NewSessionTicket is
+            // type 8); keep anything else for the caller.
+            let mut pos = 0usize;
+            let mut handshake_only = true;
+            while pos + 4 <= plaintext.len() {
+                let body_len = ((plaintext[pos + 1] as usize) << 16)
+                    | ((plaintext[pos + 2] as usize) << 8)
+                    | (plaintext[pos + 3] as usize);
+                let total = 4 + body_len;
+                if pos + total > plaintext.len() {
+                    break;
+                }
+                if plaintext[pos] > 24 {
+                    handshake_only = false;
+                    break;
+                }
+                pos += total;
+            }
+            if handshake_only && pos > 0 && pos >= plaintext.len() {
+                continue;
+            }
+            let mut i = pos;
+            while i < plaintext.len() {
+                self.pending.push(plaintext[i]);
+                i += 1;
+            }
+        }
+        let out = self.pending.clone();
+        self.pending = Vec::new();
+        Ok(out)
+    }
+}

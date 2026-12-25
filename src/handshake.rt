@@ -1,0 +1,826 @@
+#![dialect(Rust)]
+
+// The RFC 8446 TLS 1.3 client handshake, ported to Rattle's Rust
+// dialect: ClientHello construction, the ServerHello key exchange,
+// the §7.1 secret schedule, the record-layer AEAD framing, and the
+// encrypted handshake walk (EncryptedExtensions, Certificate,
+// CertificateVerify, Finished) with server authentication.
+//
+// Port substitutions:
+// - Caller-supplied randomness (client random, x25519 secret, ticket
+//   absent) keeps every step deterministic and testable.
+// - One cipher suite (TLS_AES_128_GCM_SHA256) and one key exchange
+//   (x25519); PSK, tickets, key updates and client auth stay out of
+//   scope.
+// - The async transport reduces to pure byte-shoveling: the caller
+//   wraps `to_send` payloads in its stream and feeds received record
+//   payloads back in.
+
+use crate::certificate::{
+    parse_certificate, verify_certificate_verify, verify_issuer_signature, hostname_matches,
+    Certificate, PublicKey, ALG_ECDSA_SECP256R1_SHA256, ALG_RSA_PSS_RSAE_SHA256,
+};
+use crate::gcm::Aes128Gcm;
+use crate::hkdf::{
+    derive_secret, extract, finished_key, finished_verify_data, traffic_keys, TrafficKeys,
+};
+use crate::x25519;
+use cryptography::sha256::digest as sha256_digest;
+
+pub const CIPHER_SUITE_AES_128_GCM_SHA256: u16 = 0x1301;
+pub const GROUP_X25519: u16 = 0x001D;
+pub const EXT_SERVER_NAME: u16 = 0x0000;
+pub const EXT_SUPPORTED_GROUPS: u16 = 0x000A;
+pub const EXT_SIGNATURE_ALGORITHMS: u16 = 0x000D;
+pub const EXT_SUPPORTED_VERSIONS: u16 = 0x002B;
+pub const EXT_KEY_SHARE: u16 = 0x0033;
+
+// Handshake message types.
+const HS_SERVER_HELLO: u8 = 2;
+const HS_ENCRYPTED_EXTENSIONS: u8 = 8;
+const HS_CERTIFICATE: u8 = 11;
+const HS_CERTIFICATE_VERIFY: u8 = 15;
+const HS_FINISHED: u8 = 20;
+
+// TLS record types.
+pub const RECORD_HANDSHAKE: u8 = 22;
+pub const RECORD_APPLICATION_DATA: u8 = 23;
+
+// The phase of the encrypted handshake walk.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Phase {
+    ExpectServerHello,
+    ExpectEncryptedExtensions,
+    ExpectCertificate,
+    ExpectCertificateVerify,
+    ExpectFinished,
+    Established,
+    Failed,
+}
+
+pub struct Tls13Client {
+    // Configuration.
+    server_name: String,
+    trust_anchors_der: Vec<Vec<u8>>,
+    // Randomness (caller-supplied).
+    client_random: [u8; 32],
+    ecdh_secret: [u8; 32],
+    // State.
+    phase: Phase,
+    transcript: Vec<u8>,
+    pending_handshake: Vec<u8>,
+    ecdh_public: [u8; 32],
+    handshake_secret_stash: Option<[u8; 32]>,
+    hs_client: Option<TrafficKeys>,
+    hs_server: Option<TrafficKeys>,
+    app_client: Option<TrafficKeys>,
+    app_server: Option<TrafficKeys>,
+    server_seq: u64,
+    client_seq: u64,
+    // The walk's collected state.
+    server_public: Option<PublicKey>,
+    expected_server_finished: Option<[u8; 32]>,
+    pub error: Option<&'static str>,
+}
+
+// One outgoing record payload (already AEAD-framed; the caller
+// prepends the 5-byte header type/legacy/length).
+pub struct Outbound {
+    pub record_type: u8,
+    pub payload: Vec<u8>,
+}
+
+impl Tls13Client {
+    pub fn new(
+        server_name: &str,
+        trust_anchors_der: Vec<Vec<u8>>,
+        client_random: [u8; 32],
+        ecdh_secret: [u8; 32],
+    ) -> Tls13Client {
+        let ecdh_public = x25519::public_key(&ecdh_secret);
+        Tls13Client {
+            server_name: server_name.to_string(),
+            trust_anchors_der,
+            client_random,
+            ecdh_secret,
+            phase: Phase::ExpectServerHello,
+            transcript: Vec::new(),
+            pending_handshake: Vec::new(),
+            ecdh_public,
+            handshake_secret_stash: None,
+            hs_client: None,
+            hs_server: None,
+            app_client: None,
+            app_server: None,
+            server_seq: 0,
+            client_seq: 0,
+            server_public: None,
+            expected_server_finished: None,
+            error: None,
+        }
+    }
+
+    // -- helpers ------------------------------------------------------------
+
+    fn push_u16(out: &mut Vec<u8>, value: u16) {
+        out.push((value >> 8) as u8);
+        out.push(value as u8);
+    }
+
+    fn push_u24(out: &mut Vec<u8>, value: usize) {
+        out.push((value >> 16) as u8);
+        out.push(((value >> 8) & 0xFF) as u8);
+        out.push(value as u8);
+    }
+
+    fn push_handshake_header(out: &mut Vec<u8>, message_type: u8, length: usize) {
+        out.push(message_type);
+        Self::push_u24(out, length);
+    }
+
+    fn push_extension(out: &mut Vec<u8>, kind: u16, body: &[u8]) {
+        Self::push_u16(out, kind);
+        Self::push_u16(out, body.len() as u16);
+        let mut i = 0;
+        while i < body.len() {
+            out.push(body[i]);
+            i += 1;
+        }
+    }
+
+    fn transcript_hash(&self) -> [u8; 32] {
+        sha256_digest(&self.transcript)
+    }
+
+    // -- client hello ---------------------------------------------------------
+
+    // Builds the ClientHello handshake message and stages it in the
+    // transcript. The caller wraps the bytes in a plaintext handshake
+    // record.
+    pub fn client_hello(&mut self) -> Vec<u8> {
+        let mut body: Vec<u8> = Vec::new();
+        body.push(3);
+        body.push(3); // legacy_version 1.2
+        let mut i = 0;
+        while i < 32 {
+            body.push(self.client_random[i]);
+            i += 1;
+        }
+        // legacy_session_id: 32 zero bytes (the 1.3 middlebox compat).
+        body.push(32);
+        let mut i = 0;
+        while i < 32 {
+            body.push(0);
+            i += 1;
+        }
+        // cipher_suites.
+        Self::push_u16(&mut body, 2);
+        Self::push_u16(&mut body, CIPHER_SUITE_AES_128_GCM_SHA256);
+        // legacy_compression_methods: null only.
+        body.push(1);
+        body.push(0);
+        // Extensions.
+        let mut extensions: Vec<u8> = Vec::new();
+        // server_name.
+        let host = self.server_name.as_bytes();
+        let mut sni_body: Vec<u8> = Vec::new();
+        Self::push_u16(&mut sni_body, (host.len() + 3) as u16);
+        sni_body.push(0);
+        Self::push_u16(&mut sni_body, host.len() as u16);
+        let mut i = 0;
+        while i < host.len() {
+            sni_body.push(host[i]);
+            i += 1;
+        }
+        Self::push_extension(&mut extensions, EXT_SERVER_NAME, &sni_body);
+        // supported_groups: x25519.
+        let mut groups: Vec<u8> = Vec::new();
+        Self::push_u16(&mut groups, 2);
+        Self::push_u16(&mut groups, GROUP_X25519);
+        Self::push_extension(&mut extensions, EXT_SUPPORTED_GROUPS, &groups);
+        // signature_algorithms.
+        let mut algs: Vec<u8> = Vec::new();
+        Self::push_u16(&mut algs, 4);
+        Self::push_u16(&mut algs, ALG_RSA_PSS_RSAE_SHA256);
+        Self::push_u16(&mut algs, ALG_ECDSA_SECP256R1_SHA256);
+        Self::push_extension(&mut extensions, EXT_SIGNATURE_ALGORITHMS, &algs);
+        // supported_versions: 1.3.
+        let mut versions: Vec<u8> = Vec::new();
+        versions.push(2);
+        versions.push(3);
+        versions.push(4);
+        Self::push_extension(&mut extensions, EXT_SUPPORTED_VERSIONS, &versions);
+        // key_share: x25519 public.
+        let mut key_share: Vec<u8> = Vec::new();
+        Self::push_u16(&mut key_share, GROUP_X25519);
+        Self::push_u16(&mut key_share, 32);
+        let mut i = 0;
+        while i < 32 {
+            key_share.push(self.ecdh_public[i]);
+            i += 1;
+        }
+        let mut ks_list: Vec<u8> = Vec::new();
+        Self::push_u16(&mut ks_list, key_share.len() as u16);
+        let mut i = 0;
+        while i < key_share.len() {
+            ks_list.push(key_share[i]);
+            i += 1;
+        }
+        Self::push_extension(&mut extensions, EXT_KEY_SHARE, &ks_list);
+
+        // The extensions vector closes the ClientHello body.
+        Self::push_u16(&mut body, extensions.len() as u16);
+        let mut i = 0;
+        while i < extensions.len() {
+            body.push(extensions[i]);
+            i += 1;
+        }
+
+        let mut message: Vec<u8> = Vec::new();
+        Self::push_handshake_header(&mut message, 1, body.len());
+        let mut i = 0;
+        while i < body.len() {
+            message.push(body[i]);
+            i += 1;
+        }
+        // The transcript carries handshake bytes only.
+        let mut i = 0;
+        while i < message.len() {
+            self.transcript.push(message[i]);
+            i += 1;
+        }
+        message
+    }
+
+    // -- record layer -----------------------------------------------------------
+
+    // Wraps a handshake message in the current client-key AEAD record
+    // (used from the client Finished onward).
+    pub fn encrypt_client_record(&mut self, handshake_bytes: &[u8]) -> Option<Outbound> {
+        let keys = match self.hs_client.clone() {
+            Some(keys) => keys,
+            None => return None,
+        };
+        let mut inner: Vec<u8> = Vec::new();
+        let mut i = 0;
+        while i < handshake_bytes.len() {
+            inner.push(handshake_bytes[i]);
+            i += 1;
+        }
+        inner.push(RECORD_HANDSHAKE); // the inner content type
+        let payload = Self::aead_seal(&keys, &inner, self.client_seq);
+        self.client_seq += 1;
+        Some(Outbound {
+            record_type: RECORD_APPLICATION_DATA,
+            payload,
+        })
+    }
+
+    // The TLS 1.3 record seal: header-as-AAD, seq-nonce, inner type.
+    // Static so callers own their sequence counters.
+    fn aead_seal(keys: &TrafficKeys, inner: &[u8], seq: u64) -> Vec<u8> {
+        let plaintext_len = inner.len() + 16;
+        let mut header: Vec<u8> = Vec::new();
+        header.push(RECORD_APPLICATION_DATA);
+        header.push(3);
+        header.push(3);
+        Self::push_u16(&mut header, plaintext_len as u16);
+        let gcm = Aes128Gcm::new(&keys.key);
+        let nonce = record_nonce(&keys.iv, seq);
+        let (ciphertext, tag) = gcm.encrypt(&nonce, &header, inner);
+        let mut payload: Vec<u8> = Vec::new();
+        let mut i = 0;
+        while i < ciphertext.len() {
+            payload.push(ciphertext[i]);
+            i += 1;
+        }
+        let mut i = 0;
+        while i < 16 {
+            payload.push(tag[i]);
+            i += 1;
+        }
+        payload
+    }
+
+    fn aead_open(keys: &TrafficKeys, payload: &[u8], seq: u64) -> Option<Vec<u8>> {
+        if payload.len() < 16 + 1 {
+            return None;
+        }
+        let mut header: Vec<u8> = Vec::new();
+        header.push(RECORD_APPLICATION_DATA);
+        header.push(3);
+        header.push(3);
+        Self::push_u16(&mut header, payload.len() as u16);
+        let gcm = Aes128Gcm::new(&keys.key);
+        let nonce = record_nonce(&keys.iv, seq);
+        let ct_len = payload.len() - 16;
+        let mut ciphertext: Vec<u8> = Vec::new();
+        let mut i = 0;
+        while i < ct_len {
+            ciphertext.push(payload[i]);
+            i += 1;
+        }
+        let mut tag = [0u8; 16];
+        let mut i = 0;
+        while i < 16 {
+            tag[i] = payload[ct_len + i];
+            i += 1;
+        }
+        match gcm.decrypt(&nonce, &header, &ciphertext, &tag) {
+            Some(inner) => {
+                // The trailing byte is the inner content type; only
+                // handshake and application data carry through.
+                let inner_type = inner[inner.len() - 1];
+                if inner_type != RECORD_HANDSHAKE && inner_type != RECORD_APPLICATION_DATA {
+                    return None;
+                }
+                Some(inner[..inner.len() - 1].to_vec())
+            }
+            None => None,
+        }
+    }
+
+    // -- server flow -------------------------------------------------------------
+
+    // Feeds one received TLS record payload (after the 5-byte header).
+    // Returns the bytes to send when the handshake completes (the
+    // client Finished record payload), and consumes application
+    // records through `pending_app`.
+    pub fn on_record(&mut self, record_type: u8, payload: &[u8]) -> Result<Option<Outbound>, &'static str> {
+        // The middlebox-compat ChangeCipherSpec is silent no-op in
+        // TLS 1.3 (RFC 8446 Appendix D.4).
+        if record_type == 20 {
+            return Ok(None);
+        }
+        match self.phase {
+            Phase::ExpectServerHello => self.on_server_hello_record(record_type, payload),
+            Phase::ExpectEncryptedExtensions
+            | Phase::ExpectCertificate
+            | Phase::ExpectCertificateVerify
+            | Phase::ExpectFinished => self.on_encrypted_record(payload),
+            _ => Err("handshake already complete"),
+        }
+    }
+
+    fn on_server_hello_record(&mut self, record_type: u8, payload: &[u8]) -> Result<Option<Outbound>, &'static str> {
+        if record_type != RECORD_HANDSHAKE {
+            return Err("expected a plaintext handshake record");
+        }
+        // The pending buffer accumulates (ServerHello may split).
+        let mut i = 0;
+        while i < payload.len() {
+            self.pending_handshake.push(payload[i]);
+            i += 1;
+        }
+        // One complete ServerHello message?
+        if self.pending_handshake.len() < 4 {
+            return Ok(None);
+        }
+        let body_len = ((self.pending_handshake[1] as usize) << 16)
+            | ((self.pending_handshake[2] as usize) << 8)
+            | (self.pending_handshake[3] as usize);
+        let total = 4 + body_len;
+        if self.pending_handshake.len() < total {
+            return Ok(None);
+        }
+        let mut message: Vec<u8> = Vec::new();
+        let mut i = 0;
+        while i < total {
+            message.push(self.pending_handshake[i]);
+            i += 1;
+        }
+        self.pending_handshake = self.pending_handshake[total..].to_vec();
+        self.process_server_hello(&message)?;
+        Ok(None)
+    }
+
+    fn process_server_hello(&mut self, message: &[u8]) -> Result<(), &'static str> {
+        if message[0] != HS_SERVER_HELLO {
+            return Err("expected ServerHello");
+        }
+        let mut pos = 4usize;
+        // legacy_version (2).
+        pos += 2;
+        // random (32).
+        pos += 32;
+        // legacy_session_id.
+        if pos >= message.len() {
+            return Err("truncated ServerHello");
+        }
+        let session_len = message[pos] as usize;
+        pos += 1 + session_len;
+        // cipher_suite.
+        if pos + 2 > message.len() {
+            return Err("truncated ServerHello");
+        }
+        let cipher = ((message[pos] as u16) << 8) | (message[pos + 1] as u16);
+        if cipher != CIPHER_SUITE_AES_128_GCM_SHA256 {
+            return Err("server chose an unsupported cipher suite");
+        }
+        pos += 2;
+        // legacy_compression.
+        if pos >= message.len() {
+            return Err("truncated ServerHello");
+        }
+        let compression_len = message[pos] as usize;
+        pos += 1 + compression_len;
+        // extensions.
+        if pos + 2 > message.len() {
+            return Err("truncated ServerHello");
+        }
+        let ext_total = ((message[pos] as usize) << 8) | (message[pos + 1] as usize);
+        pos += 2;
+        let ext_end = pos + ext_total;
+        if ext_end > message.len() {
+            return Err("truncated ServerHello extensions");
+        }
+        let mut server_share: Option<[u8; 32]> = None;
+        let mut negotiated_13 = false;
+        while pos + 4 <= ext_end {
+            let kind = ((message[pos] as u16) << 8) | (message[pos + 1] as u16);
+            let len = ((message[pos + 2] as usize) << 8) | (message[pos + 3] as usize);
+            pos += 4;
+            if pos + len > ext_end {
+                return Err("truncated extension");
+            }
+            if kind == EXT_SUPPORTED_VERSIONS && len == 2 {
+                negotiated_13 = message[pos] == 3 && message[pos + 1] == 4;
+            } else if kind == EXT_KEY_SHARE && len == 36 {
+                let group = ((message[pos] as u16) << 8) | (message[pos + 1] as u16);
+                let key_len = ((message[pos + 2] as usize) << 8) | (message[pos + 3] as usize);
+                if group != GROUP_X25519 || key_len != 32 {
+                    return Err("unsupported key share group");
+                }
+                let mut share = [0u8; 32];
+                let mut i = 0;
+                while i < 32 {
+                    share[i] = message[pos + 4 + i];
+                    i += 1;
+                }
+                server_share = Some(share);
+            }
+            pos += len;
+        }
+        if !negotiated_13 {
+            return Err("server did not negotiate TLS 1.3");
+        }
+        let share = match server_share {
+            Some(share) => share,
+            None => return Err("server sent no key share"),
+        };
+        // The transcript now covers CH..SH.
+        let mut i = 0;
+        while i < message.len() {
+            self.transcript.push(message[i]);
+            i += 1;
+        }
+        // The key schedule through the handshake traffic secrets.
+        let shared = x25519::shared_secret(&self.ecdh_secret, &share);
+        // TLS 1.3's early secret extracts over 32 zero octets of IKM,
+        // not an empty IKM.
+        let mut zeros: Vec<u8> = Vec::new();
+        let mut zi = 0;
+        while zi < 32 {
+            zeros.push(0u8);
+            zi += 1;
+        }
+        let early = extract(None, &zeros);
+        let derived1 = derive_secret(&early, "derived", &sha256_digest(&[]));
+        let handshake_secret = extract(Some(&derived1), &shared);
+        self.handshake_secret_stash = Some(handshake_secret);
+        let th = self.transcript_hash();
+        self.hs_client = Some(traffic_keys(&derive_secret(&handshake_secret, "c hs traffic", &th)));
+        self.hs_server = Some(traffic_keys(&derive_secret(&handshake_secret, "s hs traffic", &th)));
+        self.phase = Phase::ExpectEncryptedExtensions;
+        // The sequence numbers reset for the new keys.
+        self.server_seq = 0;
+        self.client_seq = 0;
+        Ok(())
+    }
+
+    fn on_encrypted_record(&mut self, payload: &[u8]) -> Result<Option<Outbound>, &'static str> {
+        let keys = match self.hs_server.clone() {
+            Some(keys) => keys,
+            None => return Err("no handshake keys"),
+        };
+        let inner = match Self::aead_open(&keys, payload, self.server_seq) {
+            Some(inner) => inner,
+            None => return Err("record decryption failed"),
+        };
+        self.server_seq += 1;
+        let mut i = 0;
+        while i < inner.len() {
+            self.pending_handshake.push(inner[i]);
+            i += 1;
+        }
+        self.drain_pending()
+    }
+
+    // Processes every complete handshake message in the pending
+    // buffer according to the phase.
+    fn drain_pending(&mut self) -> Result<Option<Outbound>, &'static str> {
+        loop {
+            if self.pending_handshake.len() < 4 {
+                return Ok(None);
+            }
+            let message_type = self.pending_handshake[0];
+            let body_len = ((self.pending_handshake[1] as usize) << 16)
+                | ((self.pending_handshake[2] as usize) << 8)
+                | (self.pending_handshake[3] as usize);
+            let total = 4 + body_len;
+            if self.pending_handshake.len() < total {
+                return Ok(None);
+            }
+            let body = self.pending_handshake[4..total].to_vec();
+            self.pending_handshake = self.pending_handshake[total..].to_vec();
+            match self.phase {
+                Phase::ExpectEncryptedExtensions => {
+                    if message_type != HS_ENCRYPTED_EXTENSIONS {
+                        return Err("expected EncryptedExtensions");
+                    }
+                    self.stage_message(HS_ENCRYPTED_EXTENSIONS, &body);
+                    self.phase = Phase::ExpectCertificate;
+                }
+                Phase::ExpectCertificate => {
+                    if message_type != HS_CERTIFICATE {
+                        return Err("expected Certificate");
+                    }
+                    self.stage_message(HS_CERTIFICATE, &body);
+                    self.process_certificate(&body)?;
+                    self.phase = Phase::ExpectCertificateVerify;
+                }
+                Phase::ExpectCertificateVerify => {
+                    if message_type != HS_CERTIFICATE_VERIFY {
+                        return Err("expected CertificateVerify");
+                    }
+                    // The CertificateVerify signs CH..Certificate, so
+                    // the check runs before the message is staged.
+                    self.process_certificate_verify(&body)?;
+                    self.stage_message(HS_CERTIFICATE_VERIFY, &body);
+                    self.phase = Phase::ExpectFinished;
+                }
+                Phase::ExpectFinished => {
+                    if message_type != HS_FINISHED {
+                        return Err("expected Finished");
+                    }
+                    // process_finished stages the Finished itself,
+                    // after the verify_data check.
+                    let outbound = self.process_finished(&body)?;
+                    self.phase = Phase::Established;
+                    return Ok(outbound);
+                }
+                Phase::Established => {
+                    // Post-handshake messages (session tickets) are
+                    // dropped; NewSessionTicket = type 4.
+                    if message_type == 4 {
+                        continue;
+                    }
+                    return Err("unexpected post-handshake message");
+                }
+                _ => return Err("wrong phase for handshake message"),
+            }
+        }
+    }
+
+    // The transcript staging: prepend the header then the body.
+    fn stage_message(&mut self, message_type: u8, body: &[u8]) {
+        let mut header: Vec<u8> = Vec::new();
+        Self::push_handshake_header(&mut header, message_type, body.len());
+        let mut i = 0;
+        while i < header.len() {
+            self.transcript.push(header[i]);
+            i += 1;
+        }
+        let mut i = 0;
+        while i < body.len() {
+            self.transcript.push(body[i]);
+            i += 1;
+        }
+    }
+
+    fn process_certificate(&mut self, body: &[u8]) -> Result<(), &'static str> {
+        let mut pos = 0usize;
+        // certificate_request_context (empty from a server).
+        if pos >= body.len() {
+            return Err("truncated Certificate");
+        }
+        let context_len = body[pos] as usize;
+        pos += 1 + context_len;
+        // The chain.
+        if pos + 3 > body.len() {
+            return Err("truncated Certificate chain");
+        }
+        let chain_len = ((body[pos] as usize) << 16) | ((body[pos + 1] as usize) << 8) | (body[pos + 2] as usize);
+        pos += 3;
+        let chain_end = pos + chain_len;
+        if chain_end > body.len() {
+            return Err("truncated Certificate chain");
+        }
+        let mut certs: Vec<Certificate> = Vec::new();
+        while pos + 3 <= chain_end {
+            let cert_len = ((body[pos] as usize) << 16) | ((body[pos + 1] as usize) << 8) | (body[pos + 2] as usize);
+            pos += 3;
+            if pos + cert_len > chain_end {
+                return Err("truncated certificate entry");
+            }
+            let der = body[pos..pos + cert_len].to_vec();
+            pos += cert_len;
+            // Extensions (u16) per entry.
+            if pos + 2 > chain_end {
+                return Err("truncated certificate extensions");
+            }
+            let ext_len = ((body[pos] as usize) << 8) | (body[pos + 1] as usize);
+            pos += 2 + ext_len;
+            let certificate = parse_certificate(&der)?;
+            certs.push(certificate);
+        }
+        if certs.len() == 0 {
+            return Err("empty certificate chain");
+        }
+        // Hostname match against the leaf.
+        if !hostname_matches(&certs[0].dns_names, &self.server_name) {
+            return Err("certificate does not match the server name");
+        }
+        // Issuer signatures along the chain.
+        let mut i = 0;
+        while i + 1 < certs.len() {
+            if !verify_issuer_signature(&certs[i], &certs[i + 1]) {
+                return Err("certificate chain signature invalid");
+            }
+            i += 1;
+        }
+        // The last certificate must be a trust anchor (byte-exact).
+        let last = &certs[certs.len() - 1];
+        let mut anchored = false;
+        let mut i = 0;
+        while i < self.trust_anchors_der.len() {
+            if self.trust_anchors_der[i] == last.der {
+                anchored = true;
+            }
+            i += 1;
+        }
+        if !anchored {
+            return Err("chain does not reach a trust anchor");
+        }
+        self.server_public = Some(certs[0].public_key.clone());
+        Ok(())
+    }
+
+    fn process_certificate_verify(&mut self, body: &[u8]) -> Result<(), &'static str> {
+        if body.len() < 2 {
+            return Err("truncated CertificateVerify");
+        }
+        let algorithm = ((body[0] as u16) << 8) | (body[1] as u16);
+        if algorithm != ALG_RSA_PSS_RSAE_SHA256 && algorithm != ALG_ECDSA_SECP256R1_SHA256 {
+            return Err("unsupported certificate verify algorithm");
+        }
+        if body.len() < 4 {
+            return Err("truncated CertificateVerify");
+        }
+        let signature_length = ((body[2] as usize) << 8) | (body[3] as usize);
+        if body.len() != 4 + signature_length {
+            return Err("malformed CertificateVerify signature");
+        }
+        let signature = body[4..].to_vec();
+        let server_public = match &self.server_public {
+            Some(key) => key.clone(),
+            None => return Err("no server certificate"),
+        };
+        let th = self.transcript_hash();
+        if !verify_certificate_verify(&server_public, algorithm, &th, &signature) {
+            return Err("certificate verify signature invalid");
+        }
+        Ok(())
+    }
+
+    fn process_finished(&mut self, body: &[u8]) -> Result<Option<Outbound>, &'static str> {
+        if body.len() != 32 {
+            return Err("Finished verify_data must be 32 bytes");
+        }
+        let keys = match &self.hs_server {
+            Some(keys) => keys.clone(),
+            None => return Err("no handshake keys"),
+        };
+        let fkey = finished_key(&keys.secret);
+        // The server Finished hashes CH..CertificateVerify, so the
+        // verification runs before the Finished joins the transcript.
+        let expected = finished_verify_data(&fkey, &self.transcript_hash());
+        let mut ok = true;
+        let mut i = 0;
+        while i < 32 {
+            if expected[i] != body[i] {
+                ok = false;
+            }
+            i += 1;
+        }
+        if !ok {
+            return Err("server Finished verify_data mismatch");
+        }
+        // The application secrets and the client Finished hash
+        // CH..server Finished.
+        self.stage_message(HS_FINISHED, body);
+        let empty_hash = sha256_digest(&[]);
+        let derived2 = derive_secret(&self.handshake_master(&empty_hash), "derived", &empty_hash);
+        let mut zeros: Vec<u8> = Vec::new();
+        let mut zi = 0;
+        while zi < 32 {
+            zeros.push(0u8);
+            zi += 1;
+        }
+        let master = extract(Some(&derived2), &zeros);
+        let th = self.transcript_hash();
+        self.app_client = Some(traffic_keys(&derive_secret(&master, "c ap traffic", &th)));
+        self.app_server = Some(traffic_keys(&derive_secret(&master, "s ap traffic", &th)));
+        self.server_seq = 0;
+        self.client_seq = 0;
+        // The client Finished: HMAC over the transcript hash.
+        let ckeys = match &self.hs_client {
+            Some(keys) => keys.clone(),
+            None => return Err("no client handshake keys"),
+        };
+        let cfkey = finished_key(&ckeys.secret);
+        let verify_data = finished_verify_data(&cfkey, &th);
+        let mut message: Vec<u8> = Vec::new();
+        Self::push_handshake_header(&mut message, HS_FINISHED, 32);
+        let mut i = 0;
+        while i < 32 {
+            message.push(verify_data[i]);
+            i += 1;
+        }
+        let mut i = 0;
+        while i < message.len() {
+            self.transcript.push(message[i]);
+            i += 1;
+        }
+        // The Finished is the last record of the handshake epoch; the
+        // application epoch restarts the send sequence at zero.
+        let outbound = self.encrypt_client_record(&message);
+        self.client_seq = 0;
+        Ok(outbound)
+    }
+
+    // The Handshake Secret stash between ServerHello and Finished: the
+    // master derivation re-derives from the stored handshake secret.
+    fn handshake_master(&self, empty_hash: &[u8; 32]) -> [u8; 32] {
+        // Derived#2 needs the Handshake Secret; keep it implicitly by
+        // re-deriving from the stored client handshake secret? The
+        // schedule is one-way; stash the raw handshake secret instead.
+        match &self.handshake_secret_stash {
+            Some(secret) => *secret,
+            None => {
+                let _ = empty_hash;
+                [0u8; 32]
+            }
+        }
+    }
+
+    // -- application data ----------------------------------------------------------
+
+    pub fn encrypt_application(&mut self, plaintext: &[u8]) -> Option<Vec<u8>> {
+        let keys = match &self.app_client {
+            Some(keys) => keys.clone(),
+            None => return None,
+        };
+        let mut inner: Vec<u8> = Vec::new();
+        let mut i = 0;
+        while i < plaintext.len() {
+            inner.push(plaintext[i]);
+            i += 1;
+        }
+        inner.push(RECORD_APPLICATION_DATA);
+        let payload = Self::aead_seal(&keys, &inner, self.client_seq);
+        self.client_seq += 1;
+        Some(payload)
+    }
+
+    pub fn decrypt_application(&mut self, payload: &[u8]) -> Option<Vec<u8>> {
+        let keys = match self.app_server.clone() {
+            Some(keys) => keys,
+            None => return None,
+        };
+        let inner = Self::aead_open(&keys, payload, self.server_seq)?;
+        self.server_seq += 1;
+        Some(inner)
+    }
+
+    pub fn is_established(&self) -> bool {
+        self.phase == Phase::Established
+    }
+}
+
+// The per-record nonce: iv XOR the 64-bit big-endian sequence number
+// (left-padded).
+fn record_nonce(iv: &[u8; 12], seq: u64) -> [u8; 12] {
+    let mut nonce = [0u8; 12];
+    let mut i = 0;
+    while i < 12 {
+        nonce[i] = iv[i];
+        i += 1;
+    }
+    let mut i = 0;
+    while i < 8 {
+        nonce[4 + i] ^= ((seq >> (56 - 8 * i)) & 0xFF) as u8;
+        i += 1;
+    }
+    nonce
+}

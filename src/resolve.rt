@@ -1,0 +1,51 @@
+#![dialect(Rust)]
+
+// IPv4 address parsing for the client connect path (same scheme as
+// the sql crate's resolver, local to this crate so the future
+// standalone repo needs no sibling crates beyond cryptography).
+
+use std::net::{Ipv4Addr, SocketAddr};
+
+pub fn resolve_ipv4(host: &[u8], port: u16) -> Result<SocketAddr, String> {
+    let ip = Ipv4Addr::new(
+        parse_octet(host, 0)?,
+        parse_octet(host, 1)?,
+        parse_octet(host, 2)?,
+        parse_octet(host, 3)?,
+    );
+    Ok(SocketAddr::new(std::net::IpAddr::V4(ip), port))
+}
+
+fn parse_octet(host: &[u8], index: usize) -> Result<u8, String> {
+    let mut part: Vec<u8> = Vec::new();
+    let mut seen = 0usize;
+    let mut i = 0usize;
+    while i <= host.len() {
+        if i == host.len() || host[i] == b'.' {
+            if seen == index {
+                if part.len() == 0 || part.len() > 3 {
+                    return Err("invalid host octet".to_string());
+                }
+                let mut value: u16 = 0;
+                let mut j = 0;
+                while j < part.len() {
+                    if part[j] < b'0' || part[j] > b'9' {
+                        return Err("invalid host digit".to_string());
+                    }
+                    value = value * 10 + (part[j] - b'0') as u16;
+                    j += 1;
+                }
+                if value > 255 {
+                    return Err("host octet out of range".to_string());
+                }
+                return Ok(value as u8);
+            }
+            seen += 1;
+            part = Vec::new();
+        } else {
+            part.push(host[i]);
+        }
+        i += 1;
+    }
+    Err("host has too few octets".to_string())
+}
